@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 
 FROM ghcr.io/opentofu/opentofu:1.13.1-minimal AS tofu
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tini \
     && addgroup -g 65532 opentofu \
     && adduser -D -u 65532 -G opentofu -h /home/opentofu opentofu \
