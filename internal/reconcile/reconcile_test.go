@@ -180,6 +180,110 @@ func TestReconcileRequiresLocalBackend(t *testing.T) {
 	g.Expect(run.Error).To(ContainSubstring(`backend "local" {}`))
 }
 
+var s3Backend = &config.StateBackend{Bucket: "acme-state", Key: "acme-prod/terraform.tfstate"}
+
+func TestReconcileStoresTheStateInS3(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend}, "FAKE_TOFU_PLAN=changes")
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Error).To(BeEmpty())
+	g.Expect(run.Result).To(Equal(status.ResultSucceeded))
+	g.Expect(filepath.Join(f.store.ModuleDir(), "backend_override.tf")).To(BeAnExistingFile())
+	g.Expect(f.store.StateExists()).To(BeFalse())
+	// Without a local state the controller cannot tell a first apply from one after the data volume was lost.
+	g.Expect(f.logs.FilterMessageSnippet("for the first time").Len()).To(BeZero())
+	g.Expect(f.messages()).To(ContainElement(
+		"no record of a previous apply in the data volume, planning against the state in S3"))
+	persisted, err := f.store.ReadPersisted()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(persisted.LastAppliedBackend).To(Equal("s3://acme-state/acme-prod/terraform.tfstate"))
+}
+
+func TestReconcileLocalBackendRemovesTheOverride(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{})
+	override := filepath.Join(f.store.ModuleDir(), "backend_override.tf")
+	g.Expect(os.WriteFile(override, []byte(`terraform { backend "s3" {} }`), 0o600)).To(Succeed())
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultSucceeded))
+	g.Expect(override).NotTo(BeAnExistingFile())
+}
+
+func TestReconcileRefusesToChangeTheBackend(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend}, "FAKE_TOFU_PLAN=changes")
+	g.Expect(f.reconciler.Reconcile(context.Background()).Result).To(Equal(status.ResultSucceeded))
+
+	f.cfg.StateBackend = nil
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring(
+		"the last apply stored the state in s3://acme-state/acme-prod/terraform.tfstate, but it would now be stored " +
+			"in the data volume"))
+
+	f.cfg.StateBackend = &config.StateBackend{Bucket: "acme-state", Key: "other/terraform.tfstate"}
+	run = f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring("would now be stored in s3://acme-state/other/terraform.tfstate"))
+}
+
+func TestReconcileRefusesS3AfterALocalApply(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{}, "FAKE_TOFU_PLAN=changes")
+	g.Expect(f.reconciler.Reconcile(context.Background()).Result).To(Equal(status.ResultSucceeded))
+
+	f.cfg.StateBackend = s3Backend
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring("the last apply stored the state in the data volume"))
+}
+
+func TestReconcileRefusesS3AfterAnApplyOfAnOlderController(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend})
+	// An older controller recorded no backend, since the state could only be in the data volume.
+	g.Expect(f.store.WritePersisted(store.Persisted{LastAppliedVersion: "1.0.0"})).To(Succeed())
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring("the last apply stored the state in the data volume"))
+}
+
+func TestReconcileRefusesS3WithALocalState(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend})
+	g.Expect(os.WriteFile(f.store.StatePath(), []byte(`{"version":4}`), 0o600)).To(Succeed())
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring("but the data volume holds a state"))
+}
+
+func TestReconcileChecksTheS3Backend(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend}, "FAKE_TOFU_BACKEND_BUCKET=other-bucket")
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(run.Error).To(ContainSubstring(`the s3 backend has bucket set to "other-bucket" instead of "acme-state"`))
+}
+
+func TestReconcileExplainsALockInS3(t *testing.T) {
+	g := NewWithT(t)
+	f := newFixture(t, config.Config{StateBackend: s3Backend}, "FAKE_TOFU_PLAN=locked")
+
+	run := f.reconciler.Reconcile(context.Background())
+	g.Expect(run.Result).To(Equal(status.ResultFailed))
+	g.Expect(f.logs.FilterMessageSnippet(
+		"delete s3://acme-state/acme-prod/terraform.tfstate.tflock and the next run continues").Len()).To(Equal(1))
+
+	local := newFixture(t, config.Config{}, "FAKE_TOFU_PLAN=locked")
+	local.reconciler.Reconcile(context.Background())
+	g.Expect(local.logs.FilterMessageSnippet(".tflock").Len()).To(BeZero())
+}
+
 func TestReconcileDestroyNeedsTheInstanceName(t *testing.T) {
 	g := NewWithT(t)
 	f := newFixture(t, config.Config{DestroyConfirm: "yes"}, "FAKE_TOFU_PLAN=changes")

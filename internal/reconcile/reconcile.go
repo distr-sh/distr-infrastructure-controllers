@@ -116,10 +116,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) status.Run {
 		persisted.LastAppliedVersion = r.cfg.AppVersion
 		persisted.LastAppliedModule = r.moduleDigest
 		persisted.LastAppliedConfig = r.configHash
+		persisted.LastAppliedBackend = r.backendID()
 	case status.ResultDestroyed:
 		persisted.LastAppliedVersion = ""
 		persisted.LastAppliedModule = ""
 		persisted.LastAppliedConfig = ""
+		persisted.LastAppliedBackend = ""
 	}
 	if err := r.store.WritePersisted(persisted); err != nil {
 		r.logger.Warn("could not save the status of this run", zap.Error(err))
@@ -141,8 +143,15 @@ func (r *Reconciler) reconcile(
 				"unset it to keep reconciling", r.cfg.DestroyConfirm, r.cfg.InstanceName)
 	}
 
+	if err := r.checkBackendUnchanged(persisted); err != nil {
+		return status.ResultFailed, nil, err
+	}
+	if r.cfg.StateBackend != nil && persisted.LastAppliedVersion == "" {
+		r.logger.Info("no record of a previous apply in the data volume, planning against the state in S3")
+	}
+
 	r.logger.Info("initializing the working directory")
-	if err := r.tofu.Init(ctx, r.store.StatePath()); err != nil {
+	if err := r.tofu.Init(ctx, r.backend()); err != nil {
 		return status.ResultFailed, nil, err
 	}
 
@@ -156,6 +165,7 @@ func (r *Reconciler) reconcile(
 	}
 	plan, err := r.tofu.Plan(ctx, planFile, destroy)
 	if err != nil {
+		r.explainLock(err)
 		return status.ResultFailed, nil, err
 	}
 
@@ -188,6 +198,7 @@ func (r *Reconciler) reconcile(
 		r.logger.Info("applying")
 	}
 	if _, err := r.tofu.Apply(ctx, planFile); err != nil {
+		r.explainLock(err)
 		return status.ResultFailed, changes, err
 	}
 
@@ -196,6 +207,62 @@ func (r *Reconciler) reconcile(
 		return status.ResultDestroyed, changes, nil
 	}
 	return status.ResultSucceeded, changes, nil
+}
+
+// backend keeps the state in the data directory, unless STATE_BACKEND_URL points it at S3.
+func (r *Reconciler) backend() tofu.Backend {
+	if b := r.cfg.StateBackend; b != nil {
+		return tofu.S3Backend(b.Bucket, b.Key)
+	}
+	return tofu.LocalBackend(r.store.StatePath())
+}
+
+// backendID names the backend in status.json: "local" or the s3:// URL of the state.
+func (r *Reconciler) backendID() string {
+	if b := r.cfg.StateBackend; b != nil {
+		return b.String()
+	}
+	return "local"
+}
+
+func describeBackend(id string) string {
+	if id == "local" {
+		return "the data volume"
+	}
+	return id
+}
+
+// checkBackendUnchanged fails a run whose state would be somewhere else than the state of the last apply. OpenTofu
+// would find no state there and plan to create all infrastructure again. The controller does not move the state.
+func (r *Reconciler) checkBackendUnchanged(persisted store.Persisted) error {
+	recorded := persisted.LastAppliedBackend
+	if recorded == "" && persisted.LastAppliedVersion != "" {
+		// Before STATE_BACKEND_URL the state could only be in the data volume.
+		recorded = "local"
+	}
+	current := r.backendID()
+	if recorded != "" && recorded != current {
+		return fmt.Errorf("the last apply stored the state in %s, but it would now be stored in %s. The controller "+
+			"does not move the state: restore STATE_BACKEND_URL, or move the state yourself and remove status.json "+
+			"from the data volume", describeBackend(recorded), describeBackend(current))
+	}
+	if r.cfg.StateBackend != nil && r.store.StateExists() {
+		return fmt.Errorf("STATE_BACKEND_URL stores the state in %s, but the data volume holds a state at %s. The "+
+			"controller does not move the state: unset STATE_BACKEND_URL, or move the state yourself and remove it "+
+			"from the data volume", current, r.store.StatePath())
+	}
+	return nil
+}
+
+// explainLock tells what to do about a lock in S3 that a lost host left behind. OpenTofu's message names the state
+// rather than the lock file and suggests force-unlock, which cannot run inside the controller.
+func (r *Reconciler) explainLock(err error) {
+	if r.cfg.StateBackend == nil || !strings.Contains(err.Error(), "Error acquiring the state lock") {
+		return
+	}
+	r.logger.Error(fmt.Sprintf("the state is locked by another run. If no other OpenTofu controller for instance %s "+
+		"is running, for example because its host was lost during a run, delete %s.tflock and the next run "+
+		"continues", r.cfg.InstanceName, r.cfg.StateBackend))
 }
 
 // showPlan logs the plan for a review. With APPLY_MODE=plan a destroy is still applied, since DESTROY_CONFIRM
@@ -215,7 +282,7 @@ func (r *Reconciler) showPlan(ctx context.Context, planFile string) {
 
 func (r *Reconciler) explainChanges(persisted store.Persisted) {
 	switch {
-	case persisted.LastAppliedVersion == "" && !r.store.StateExists():
+	case persisted.LastAppliedVersion == "" && r.cfg.StateBackend == nil && !r.store.StateExists():
 		r.logger.Info(fmt.Sprintf("provisioning instance %s for the first time", r.cfg.InstanceName))
 	case persisted.LastAppliedVersion == "":
 		return

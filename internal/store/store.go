@@ -33,6 +33,9 @@ type Persisted struct {
 	LastAppliedVersion string `json:"lastAppliedVersion,omitempty"`
 	LastAppliedModule  string `json:"lastAppliedModule,omitempty"`
 	LastAppliedConfig  string `json:"lastAppliedConfig,omitempty"`
+	// LastAppliedBackend is where the last successful apply stored the state: "local" or an s3:// URL. A run
+	// against another backend would find no state and plan to create everything again.
+	LastAppliedBackend string `json:"lastAppliedBackend,omitempty"`
 }
 
 func Open(dir string) (*Store, error) {

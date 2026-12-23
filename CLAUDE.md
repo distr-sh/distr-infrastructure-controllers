@@ -49,7 +49,8 @@ mise exec -- tofu -chdir=examples/opentofu/<name> init -upgrade -backend=false #
 - The image is the only source of the configuration: the controller replaces the copy in the data volume on
   every start. OpenTofu downloads the providers at runtime into the plugin cache in the data volume.
 - The state, the configuration and the providers live in a named volume on Docker, which an undeploy in
-  Distr removes, and in a retained volume claim on Kubernetes. Host directories cannot be mounted on Docker.
+  Distr removes, and in a retained volume claim on Kubernetes. With `STATE_BACKEND_URL` the state lives in S3
+  instead. Host directories cannot be mounted on Docker.
 - Destroying needs `DESTROY_CONFIRM` set to the instance name. Do not add another path that destroys.
 - Pin provider and module versions exactly, and keep the examples on the same provider versions.
 - Write the commands of a task into `mise.toml` instead of a script in `hack/`, and do not add scripts that

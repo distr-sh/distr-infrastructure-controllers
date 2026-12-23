@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -24,6 +26,19 @@ const (
 	LogFormatConsole LogFormat = "console"
 	LogFormatJSON    LogFormat = "json"
 )
+
+// StateBackend locates the state in an S3 bucket instead of the data directory.
+type StateBackend struct {
+	Bucket string
+	Key    string
+}
+
+func (b *StateBackend) String() string {
+	return "s3://" + b.Bucket + "/" + b.Key
+}
+
+// stateFileName follows the instance name in the key of the state in S3, like the local backend names its file.
+const stateFileName = "terraform.tfstate"
 
 // minPassphraseLength is the minimum OpenTofu accepts for the pbkdf2 key provider.
 const minPassphraseLength = 16
@@ -51,9 +66,12 @@ type Config struct {
 	ProgressInterval          time.Duration
 	DestroyConfirm            string
 	StateEncryptionPassphrase string
-	HealthAddr                string
-	LogLevel                  zapcore.Level
-	LogFormat                 LogFormat
+	// StateBackend keeps the state in S3, so that it survives the loss of the data volume. Without it, the
+	// state lives in DataDir.
+	StateBackend *StateBackend
+	HealthAddr   string
+	LogLevel     zapcore.Level
+	LogFormat    LogFormat
 }
 
 func (c *Config) DestroyRequested() bool {
@@ -99,6 +117,13 @@ func FromEnv(lookup func(string) (string, bool)) (*Config, error) {
 	if cfg.StateEncryptionPassphrase != "" && len(cfg.StateEncryptionPassphrase) < minPassphraseLength {
 		p.fail(fmt.Sprintf("STATE_ENCRYPTION_PASSPHRASE must be at least %d characters long", minPassphraseLength))
 	}
+	if v := p.string("STATE_BACKEND_URL", ""); v != "" {
+		backend, err := parseStateBackendURL(v, cfg.InstanceName)
+		if err != nil {
+			p.fail(err.Error())
+		}
+		cfg.StateBackend = backend
+	}
 	if (cfg.RegistryUsername == "") != (cfg.RegistryPassword == "") {
 		p.fail("REGISTRY_USERNAME and REGISTRY_PASSWORD must be set together")
 	}
@@ -110,6 +135,18 @@ func FromEnv(lookup func(string) (string, bool)) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// parseStateBackendURL parses s3://<bucket>/<path> into the bucket and the key <path>/<instance>/terraform.tfstate.
+// The instance name in the key keeps two installations that share a URL from sharing a state.
+func parseStateBackendURL(v, instanceName string) (*StateBackend, error) {
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "s3" || u.Host == "" || u.Port() != "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" {
+		return nil, fmt.Errorf("STATE_BACKEND_URL must look like s3://<bucket>/<path>, got %q", v)
+	}
+	key := path.Join(strings.Trim(u.Path, "/"), instanceName, stateFileName)
+	return &StateBackend{Bucket: u.Host, Key: key}, nil
 }
 
 type parser struct {

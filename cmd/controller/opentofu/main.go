@@ -133,6 +133,11 @@ func run(ctx context.Context, cfg *config.Config, logger *zap.Logger) error {
 		fields = append(fields, zap.String("providerMirror", cfg.ProviderMirror))
 	}
 	logger.Info("starting the OpenTofu controller", fields...)
+	if cfg.StateBackend != nil {
+		logger.Info(fmt.Sprintf("keeping the state in %s, so it survives losing the data volume", cfg.StateBackend))
+	} else {
+		logger.Info("keeping the state in the data volume at " + dataStore.StatePath())
+	}
 
 	listener, err := net.Listen("tcp", cfg.HealthAddr)
 	if err != nil {

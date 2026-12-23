@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,15 +65,40 @@ func (r *Runner) Version(ctx context.Context) (string, error) {
 	return v.Version, nil
 }
 
-// Init initializes the working directory with the local backend storing its state at statePath. The
-// providers have to match the dependency lock file of the configuration.
-func (r *Runner) Init(ctx context.Context, statePath string) error {
+// backendOverrideFile replaces the empty local backend of the configuration with another backend. OpenTofu
+// merges files ending in _override.tf into the configuration, and a backend block in them takes precedence.
+const backendOverrideFile = "backend_override.tf"
+
+// Backend is where OpenTofu stores the state: the type of a backend and its -backend-config arguments.
+type Backend struct {
+	Type   string
+	Config map[string]string
+}
+
+// LocalBackend stores the state in the file at path, which has to be on the data volume.
+func LocalBackend(path string) Backend {
+	return Backend{Type: "local", Config: map[string]string{"path": path}}
+}
+
+// S3Backend stores the state in an S3 bucket and locks it with a lock file next to it. The region comes from
+// AWS_REGION or AWS_DEFAULT_REGION like for the AWS provider.
+func S3Backend(bucket, key string) Backend {
+	return Backend{Type: "s3", Config: map[string]string{"bucket": bucket, "key": key, "use_lockfile": "true"}}
+}
+
+// Init initializes the working directory with the backend. The providers have to match the dependency lock
+// file of the configuration. The configuration declares an empty local backend, which an override file
+// replaces for any other backend.
+func (r *Runner) Init(ctx context.Context, backend Backend) error {
+	if err := r.writeBackendOverride(backend); err != nil {
+		return err
+	}
+	args := []string{"init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly"}
+	for _, key := range slices.Sorted(maps.Keys(backend.Config)) {
+		args = append(args, "-backend-config="+key+"="+backend.Config[key])
+	}
 	tail := newTail(errorTailLines)
-	exitCode, err := r.run(ctx,
-		[]string{
-			"init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
-			"-backend-config=path=" + statePath,
-		},
+	exitCode, err := r.run(ctx, args,
 		func(line string) { tail.add(line); r.Logger.Debug(line) },
 		func(line string) { tail.add(line); r.Logger.Debug(line) },
 	)
@@ -85,7 +111,7 @@ func (r *Runner) Init(ctx context.Context, statePath string) error {
 		}
 		return fmt.Errorf("tofu init failed with exit code %d", exitCode)
 	}
-	if err := r.checkLocalBackend(statePath); err != nil {
+	if err := r.checkBackend(backend); err != nil {
 		return err
 	}
 	if r.PluginCacheDir != "" {
@@ -96,10 +122,25 @@ func (r *Runner) Init(ctx context.Context, statePath string) error {
 	return nil
 }
 
-// checkLocalBackend fails unless init configured the local backend with statePath. Without a backend block
+func (r *Runner) writeBackendOverride(backend Backend) error {
+	path := filepath.Join(r.Dir, backendOverrideFile)
+	if backend.Type == "local" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("could not remove the backend override: %w", err)
+		}
+		return nil
+	}
+	content := fmt.Sprintf("terraform {\n  backend %q {}\n}\n", backend.Type)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		return fmt.Errorf("could not write the backend override: %w", err)
+	}
+	return nil
+}
+
+// checkBackend fails unless init configured the backend with its arguments. Without a backend block
 // OpenTofu ignores -backend-config and writes the state into the working directory, which does not survive
 // a restart of the container.
-func (r *Runner) checkLocalBackend(statePath string) error {
+func (r *Runner) checkBackend(backend Backend) error {
 	dataDir := os.Getenv("TF_DATA_DIR")
 	if dataDir == "" {
 		dataDir = ".terraform"
@@ -109,7 +150,7 @@ func (r *Runner) checkLocalBackend(statePath string) error {
 	}
 	missing := fmt.Errorf(
 		`the configuration in %s must declare an empty local backend (terraform { backend "local" {} }) `+
-			"so that the state is stored in the data directory", r.Dir)
+			"so that the controller decides where the state is stored", r.Dir)
 
 	data, err := os.ReadFile(filepath.Join(dataDir, "terraform.tfstate"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -119,21 +160,21 @@ func (r *Runner) checkLocalBackend(statePath string) error {
 	}
 	var meta struct {
 		Backend *struct {
-			Type   string `json:"type"`
-			Config struct {
-				Path string `json:"path"`
-			} `json:"config"`
+			Type   string         `json:"type"`
+			Config map[string]any `json:"config"`
 		} `json:"backend"`
 	}
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return fmt.Errorf("could not parse backend configuration: %w", err)
 	}
-	if meta.Backend == nil || meta.Backend.Type != "local" {
+	if meta.Backend == nil || meta.Backend.Type != backend.Type {
 		return missing
 	}
-	if meta.Backend.Config.Path != statePath {
-		return fmt.Errorf("the local backend stores the state at %q instead of %q, remove its path argument",
-			meta.Backend.Config.Path, statePath)
+	for _, key := range slices.Sorted(maps.Keys(backend.Config)) {
+		if got := fmt.Sprint(meta.Backend.Config[key]); got != backend.Config[key] {
+			return fmt.Errorf("the %s backend has %s set to %q instead of %q, remove the %s argument from the configuration",
+				backend.Type, key, got, backend.Config[key], key)
+		}
 	}
 	return nil
 }
