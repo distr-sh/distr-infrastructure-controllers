@@ -12,10 +12,10 @@ The OpenTofu controller provisions the infrastructure of a Bring Your Own Cloud 
 The infrastructure is just a Terraform configuration baked into the controller image, and its state lives
 in a persistent volume or in an S3 bucket.
 
-When it starts, the controller copies the configuration into its data volume, next to the state. Then it
-plans and applies the configuration every `RECONCILE_INTERVAL` and logs each step, so the deployment logs in
-Distr show what is being created, changed or destroyed, and why. To ship a new version of the infrastructure,
-you release a new image, and Distr rolls it out like any other.
+When it starts, the controller copies the configuration into its data volume, which also holds the state unless
+`STATE_BACKEND_URL` puts it in S3. Then it plans and applies the configuration every `RECONCILE_INTERVAL` and logs
+each step, so the deployment logs in Distr show what is being created, changed or destroyed, and why. To ship a new
+version of the infrastructure, you release a new image, and Distr rolls it out like any other.
 
 ```text
 2026-10-08T06:58:58.838Z INFO run #1 started {"operation": "apply", "mode": "auto", "version": "0.2.0"}
@@ -118,8 +118,8 @@ takes about 800 MB, so size the volume accordingly.
 The state in the data volume is lost with the volume, and with it the means to upgrade or destroy the
 infrastructure. Set `STATE_BACKEND_URL=s3://<bucket>/<path>` to store the state in an S3 bucket instead. The
 controller appends `INSTANCE_NAME` to the path, so the state is at `<path>/<INSTANCE_NAME>/terraform.tfstate`
-and installations that share a URL never share a state. OpenTofu locks it with a lock file next to it. The
-configuration keeps its empty `backend "local" {}` block, which the controller replaces with an S3 backend.
+and installations with different instance names never share a state. OpenTofu locks it with a lock file next to it.
+The configuration keeps its empty `backend "local" {}` block, which the controller replaces with an S3 backend.
 Set `AWS_REGION` to the region of the bucket. `STATE_ENCRYPTION_PASSPHRASE` encrypts the state in S3 as well.
 Create the bucket with versioning before you deploy, since the controller only reads and writes the state.
 
